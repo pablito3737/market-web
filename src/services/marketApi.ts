@@ -2,7 +2,7 @@ import { MarketAsset as Asset } from '../types';
 
 const FINNHUB_API_KEY = import.meta.env.VITE_FINNHUB_API_KEY?.trim();
 
-const CACHE_TTL = 30000; // 30 seconds
+const CACHE_TTL = 60000; // 60 seconds (CoinGecko rate limits are stricter)
 const cryptoCache: { data: any[], timestamp: number } = { data: [], timestamp: 0 };
 const stockCache = new Map<string, { data: any, timestamp: number }>();
 const singleCryptoCache = new Map<string, { data: any, timestamp: number }>();
@@ -11,7 +11,7 @@ const searchCache = new Map<string, { data: Asset[], timestamp: number }>();
 const newsCache = new Map<string, { data: any[], timestamp: number }>();
 
 function mapCrypto(coin: any, applyJitter = true): Asset {
-  const basePrice = parseFloat(coin.priceUsd || 0);
+  const basePrice = parseFloat(coin.current_price || 0);
   const jitter = applyJitter ? basePrice * (Math.random() * 0.0002 - 0.0001) : 0;
   return {
     id: coin.id,
@@ -19,10 +19,10 @@ function mapCrypto(coin: any, applyJitter = true): Asset {
     name: coin.name,
     type: 'crypto',
     price: basePrice + jitter,
-    change24h: parseFloat(coin.changePercent24Hr || 0), // Simplifying for now
-    changePercent: parseFloat(coin.changePercent24Hr || 0),
-    volume: parseFloat(coin.volumeUsd24Hr || 0),
-    marketCap: parseFloat(coin.marketCapUsd || 0),
+    change24h: parseFloat(coin.price_change_24h || 0),
+    changePercent: parseFloat(coin.price_change_percentage_24h || 0),
+    volume: parseFloat(coin.total_volume || 0),
+    marketCap: parseFloat(coin.market_cap || 0),
     lastUpdated: new Date().toISOString()
   };
 }
@@ -56,14 +56,14 @@ export async function getCryptoAssets(limit = 50): Promise<Asset[]> {
   }
 
   try {
-    const response = await fetch(`https://api.coincap.io/v2/assets?limit=100`, { cache: 'no-store' });
+    const response = await fetch(`https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=100&page=1&sparkline=false`, { cache: 'no-store' });
     if (!response.ok) {
       if (response.status === 429) {
         if (cryptoCache.data.length > 0) {
           cryptoCache.timestamp = now;
           return getCryptoAssets(limit);
         } else {
-          console.warn('Coincap API limit reached');
+          console.warn('CoinGecko API limit reached');
           return [];
         }
       }
@@ -71,10 +71,10 @@ export async function getCryptoAssets(limit = 50): Promise<Asset[]> {
       throw new Error(`Failed to fetch crypto data: ${response.status} ${text}`);
     }
     const data = await response.json();
-    cryptoCache.data = data.data;
+    cryptoCache.data = data;
     cryptoCache.timestamp = now;
     
-    return data.data.map((c: any) => mapCrypto(c)).slice(0, limit);
+    return data.map((c: any) => mapCrypto(c)).slice(0, limit);
   } catch (error) {
     if (cryptoCache.data.length > 0) {
       return cryptoCache.data.map(c => mapCrypto(c)).slice(0, limit);
@@ -97,7 +97,7 @@ export async function getCryptoAsset(id: string): Promise<Asset | null> {
   }
 
   try {
-    const response = await fetch(`https://api.coincap.io/v2/assets/${id}`, { cache: 'no-store' });
+    const response = await fetch(`https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=${id}`, { cache: 'no-store' });
     if (!response.ok) {
       if (response.status === 404) {
         notFoundCache.set(`crypto_${id}`, now);
@@ -111,7 +111,7 @@ export async function getCryptoAsset(id: string): Promise<Asset | null> {
       throw new Error(`Failed to fetch crypto data: ${response.status} ${text}`);
     }
     const data = await response.json();
-    const coin = data.data;
+    const coin = data[0];
     if (!coin) return null;
 
     singleCryptoCache.set(id, { data: coin, timestamp: now });
@@ -177,14 +177,14 @@ export async function searchAssets(query: string): Promise<Asset[]> {
   const results: Asset[] = [];
   
   try {
-    const cryptoRes = await fetch(`https://api.coincap.io/v2/assets?search=${query}&limit=5`, { cache: 'no-store' });
-    if (cryptoRes.ok) {
-      const data = await cryptoRes.json();
-      results.push(...data.data.map((c: any) => mapCrypto(c, false)));
-    } else if (cryptoRes.status === 429 && cached) {
-      cached.timestamp = now;
-      return cached.data.map(applyJitterToAsset);
-    }
+    const allCrypto = await getCryptoAssets(100);
+    const lowerQuery = query.toLowerCase();
+    const matchedCrypto = allCrypto
+      .filter(c => c.symbol.toLowerCase().includes(lowerQuery) || c.name.toLowerCase().includes(lowerQuery))
+      .slice(0, 5);
+      
+    // Remove jitter for the base cache, it gets mapped on return
+    results.push(...matchedCrypto.map(c => ({ ...c, price: c.price })));
   } catch (e) {
     if (!cached) console.warn('Error searching crypto:', e);
   }
